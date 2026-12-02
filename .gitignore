@@ -1,0 +1,16 @@
+# 编译产物
+*.exe
+*.pdb
+*.ilk
+
+# 调试输出
+*.dump.txt
+dump*.txt
+
+# IDE / 临时文件
+.vs/
+.idea/
+*.user
+*.suo
+Thumbs.db
+desktop.ini
