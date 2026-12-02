@@ -41,7 +41,6 @@ public class WinInfo
     public bool InTray;      // 收进托盘：内容已被卸载，外部唤起只会得到白屏
     public int Unread = -1;  // 左侧竖栏上红色未读标记的像素量（-1 = 没抓到画面）
     public string AccountDir = "";
-    public long DbStamp;     // 该账号 session.db 的写入时间戳（有新消息就会变）
 }
 
 public class Card : Panel
@@ -52,8 +51,8 @@ public class Card : Panel
     public Image Avatar;
     public int Unread = -1;
     public DateTime FlashUntil = DateTime.MinValue;
+    public DateTime LastFlash = DateTime.MinValue;
     public bool FlashOn = false;
-    public long DbStamp;
     public PictureBox AvatarBox, Pic;
     public Label Num, Sub, Tip;
 
@@ -738,7 +737,6 @@ public class MainForm : Form
                                 wi.AccountKey = "wechat|" + dir;
                                 wi.AccountDir = dir;
                                 wi.AutoName = AliasOf(dir);
-                                wi.DbStamp = DbStampOf(dir);
                             }
                             else { wi.AccountKey = "wechat|pid" + p.Id; wi.AutoName = "微信"; }
                         }
@@ -901,20 +899,21 @@ public class MainForm : Form
                 c.Tip.ForeColor = Color.FromArgb(240, 130, 30);
             }
 
-            // 判定"有新消息"：红点变多 或 该账号 session.db 刚被写过
+            // 判定"有新消息"：只看画面里左侧竖栏的红点变多（session.db 每 20 秒左右就会被微信自己
+            // 触碰一次，做 WAL 检查点，拿它当新消息信号会一直误报，已弃用）
             bool newMsg = false;
             if (i.Unread >= 0)
             {
                 if (c.Unread >= 0 && i.Unread > c.Unread + 12) newMsg = true;
                 c.Unread = i.Unread;
             }
-            if (i.DbStamp != 0)
+            // 正在看这个窗口就不闪；同一张卡片 20 秒内只闪一次，避免一直刷
+            if (newMsg && GetForegroundWindow() != i.Hwnd
+                && (DateTime.Now - c.LastFlash).TotalSeconds > 20)
             {
-                if (c.DbStamp != 0 && i.DbStamp != c.DbStamp) newMsg = true;
-                c.DbStamp = i.DbStamp;
+                c.FlashUntil = DateTime.Now.AddSeconds(15);
+                c.LastFlash = DateTime.Now;
             }
-            // 正在看这个窗口就不闪，免得吵
-            if (newMsg && GetForegroundWindow() != i.Hwnd) c.FlashUntil = DateTime.Now.AddSeconds(15);
             // 闪烁期间右上角让位给"新消息"
             if (DateTime.Now < c.FlashUntil)
             {
@@ -980,20 +979,6 @@ public class MainForm : Form
         }
         try { File.WriteAllText(dumpPath, sb.ToString(), Encoding.UTF8); }
         catch { }
-    }
-
-    // 账号 session.db 的写入指纹：来新消息/会话更新时它会变（窗口最小化、收托盘也照样在写）
-    static long DbStampOf(string accountDir)
-    {
-        try
-        {
-            string p = Path.Combine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "xwechat_files"),
-                accountDir, @"db_storage\session\session.db");
-            if (!File.Exists(p)) return 0;
-            FileInfo fi = new FileInfo(p);
-            return fi.LastWriteTimeUtc.Ticks / TimeSpan.TicksPerSecond + fi.Length;
-        }
-        catch { return 0; }
     }
 
     // 数一数左侧竖栏里的红色未读标记（微信红 #FA5151）
