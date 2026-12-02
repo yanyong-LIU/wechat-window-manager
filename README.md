@@ -2,6 +2,10 @@
 
 把电脑上所有正在运行的微信窗口收进一个面板：每个号一张卡片，点一下切过去，**再点一下收起来**。不用再在任务栏里一个个翻。
 
+## 下载
+
+直接下载 **[微信窗口管家.exe](https://github.com/yanyong-LIU/wechat-window-manager/releases/latest)**，双击运行。单文件、免安装、免管理员权限（需 .NET Framework 4.x，Win10/11 自带）。
+
 ![](预览.png)
 
 ## 它解决什么问题
