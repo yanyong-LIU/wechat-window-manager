@@ -11,23 +11,50 @@ using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
+// ============ 应用定义：微信 / 企业微信 / 飞书 ============
+public class AppDef
+{
+    public string Key;          // wechat / wecom / feishu
+    public string Display;      // 微信 / 企业微信 / 飞书
+    public string[] Procs;      // 进程名
+    public string[] Classes;    // 主窗口类名（等于或包含）
+    public string[] Titles;     // 标题白名单，null 表示不校验
+    public Color Color;
+    public string Exe;          // 可执行文件路径（运行时解析）
+    public string[] ExeNames;   // 候选 exe 文件名
+    public string[] RegWords;   // 注册表 DisplayName 关键字
+}
+
 public class WinInfo
 {
     public IntPtr Hwnd;
     public int Pid;
+    public string AppKey = "";
+    public string AppDisplay = "";
+    public string AccountKey = "";
+    public string AutoName = "";
     public string Title = "";
     public DateTime Started = DateTime.MinValue;
     public Bitmap Raw;
     public int W, H;
     public bool Minimized;   // 最小化到任务栏（还能安全还原）
-    public bool InTray;      // 收进托盘：内容已被微信卸载，外部唤起只会得到白屏
+    public bool InTray;      // 收进托盘：内容已被卸载，外部唤起只会得到白屏
+    public int Unread = -1;  // 左侧竖栏上红色未读标记的像素量（-1 = 没抓到画面）
+    public string AccountDir = "";
+    public long DbStamp;     // 该账号 session.db 的写入时间戳（有新消息就会变）
 }
 
 public class Card : Panel
 {
     public IntPtr Hwnd;
     public int Pid;
-    public PictureBox Pic;
+    public string AccountKey = "";
+    public Image Avatar;
+    public int Unread = -1;
+    public DateTime FlashUntil = DateTime.MinValue;
+    public bool FlashOn = false;
+    public long DbStamp;
+    public PictureBox AvatarBox, Pic;
     public Label Num, Sub, Tip;
 
     public Card()
@@ -37,20 +64,27 @@ public class Card : Panel
         BackColor = Color.White;
         BorderStyle = BorderStyle.FixedSingle;
 
+        AvatarBox = new PictureBox();
+        AvatarBox.Location = new Point(12, 158);
+        AvatarBox.Size = new Size(38, 38);
+        AvatarBox.BackColor = Color.Transparent;
+        AvatarBox.Visible = false;
+
         Num = new Label();
         Num.Text = "微信";
-        Num.Font = new Font("Microsoft YaHei UI", 10f, FontStyle.Bold);
+        Num.Font = new Font("Microsoft YaHei UI", 9f, FontStyle.Bold);
         Num.ForeColor = Color.FromArgb(32, 32, 32);
         Num.Location = new Point(8, 8);
-        Num.Size = new Size(120, 22);
+        Num.Size = new Size(122, 22);
         Num.BackColor = Color.White;
+        Num.AutoEllipsis = true;
 
         Tip = new Label();
         Tip.Text = "点击切换";
-        Tip.Font = new Font("Microsoft YaHei UI", 8f);
+        Tip.Font = new Font("Microsoft YaHei UI", 7.5f);
         Tip.ForeColor = Color.FromArgb(7, 193, 96);
-        Tip.Location = new Point(122, 9);
-        Tip.Size = new Size(80, 20);
+        Tip.Location = new Point(132, 9);
+        Tip.Size = new Size(74, 20);
         Tip.TextAlign = ContentAlignment.MiddleRight;
         Tip.Anchor = AnchorStyles.Top | AnchorStyles.Right;
         Tip.BackColor = Color.White;
@@ -71,10 +105,113 @@ public class Card : Panel
         Sub.Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right;
         Sub.BackColor = Color.White;
 
+        Controls.Add(AvatarBox);
         Controls.Add(Num);
         Controls.Add(Tip);
         Controls.Add(Pic);
         Controls.Add(Sub);
+    }
+}
+
+// ============ 自定义名称持久化 ============
+public static class Names
+{
+    static string Dir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "微信窗口管家");
+    static string File1 = Path.Combine(Dir, "names.txt");
+    static Dictionary<string, string> map;
+
+    static void Ensure()
+    {
+        if (map != null) return;
+        map = new Dictionary<string, string>();
+        try
+        {
+            if (File.Exists(File1))
+                foreach (string line in File.ReadAllLines(File1, Encoding.UTF8))
+                {
+                    if (line.Length == 0) continue;
+                    int t = line.IndexOf('\t');
+                    if (t <= 0) continue;
+                    map[line.Substring(0, t)] = line.Substring(t + 1);
+                }
+        }
+        catch { }
+    }
+
+    public static string Get(string key)
+    {
+        Ensure();
+        string v;
+        return map.TryGetValue(key, out v) ? v : null;
+    }
+
+    public static void Set(string key, string name)
+    {
+        Ensure();
+        if (string.IsNullOrEmpty(name)) map.Remove(key);
+        else map[key] = name.Trim();
+        try
+        {
+            Directory.CreateDirectory(Dir);
+            StringBuilder sb = new StringBuilder();
+            foreach (KeyValuePair<string, string> kv in map) sb.AppendLine(kv.Key + "\t" + kv.Value);
+            File.WriteAllText(File1, sb.ToString(), Encoding.UTF8);
+        }
+        catch { }
+    }
+}
+
+// ============ RestartManager：查"这个文件被哪个进程占着" ============
+public static class RM
+{
+    [StructLayout(LayoutKind.Sequential)]
+    struct RM_UNIQUE_PROCESS { public int dwProcessId; public System.Runtime.InteropServices.ComTypes.FILETIME ProcessStartTime; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct RM_PROCESS_INFO
+    {
+        public RM_UNIQUE_PROCESS Process;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 256)] public string strAppName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string strServiceShortName;
+        public int ApplicationType;
+        public uint AppStatus;
+        public uint TSSessionId;
+        [MarshalAs(UnmanagedType.Bool)] public bool bRestartable;
+    }
+
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+    static extern int RmStartSession(out uint pSessionHandle, int dwSessionFlags, StringBuilder strSessionKey);
+    [DllImport("rstrtmgr.dll")] static extern int RmEndSession(uint pSessionHandle);
+    [DllImport("rstrtmgr.dll", CharSet = CharSet.Unicode)]
+    static extern int RmRegisterResources(uint pSessionHandle, uint nFiles, string[] rgsFilenames,
+        uint nApplications, [In] RM_UNIQUE_PROCESS[] rgApplications, uint nServices, string[] rgsServiceNames);
+    [DllImport("rstrtmgr.dll")]
+    static extern int RmGetList(uint dwSessionHandle, out uint pnProcInfoNeeded, ref uint pnProcInfo,
+        [In, Out] RM_PROCESS_INFO[] rgAffectedApps, ref uint lpdwRebootReasons);
+
+    public static List<int> Who(string file)
+    {
+        List<int> res = new List<int>();
+        uint session = 0;
+        try
+        {
+            StringBuilder key = new StringBuilder(512);
+            if (RmStartSession(out session, 0, key) != 0) return res;
+            if (RmRegisterResources(session, 1, new string[] { file }, 0, null, 0, null) != 0) return res;
+            uint needed = 0, count = 0, reasons = 0;
+            int r = RmGetList(session, out needed, ref count, null, ref reasons);
+            if (r == 234 || needed > 0)
+            {
+                count = needed;
+                RM_PROCESS_INFO[] arr = new RM_PROCESS_INFO[count];
+                r = RmGetList(session, out needed, ref count, arr, ref reasons);
+                if (r == 0)
+                    for (int i = 0; i < count; i++) res.Add(arr[i].Process.dwProcessId);
+            }
+        }
+        catch { }
+        finally { if (session != 0) try { RmEndSession(session); } catch { } }
+        return res;
     }
 }
 
@@ -87,7 +224,6 @@ public class MainForm : Form
     [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
     [DllImport("user32.dll")] static extern bool IsIconic(IntPtr h);
     [DllImport("user32.dll")] static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
-    [DllImport("user32.dll")] static extern int GetWindowTextLength(IntPtr h);
     [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr h, out RECT r);
     [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint flags);
     [DllImport("user32.dll")] static extern bool SetForegroundWindow(IntPtr h);
@@ -101,6 +237,7 @@ public class MainForm : Form
     [DllImport("user32.dll")] static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
     [DllImport("user32.dll")] static extern int GetClassName(IntPtr h, StringBuilder s, int n);
     [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
 
     [DllImport("ntdll.dll")] static extern int NtQuerySystemInformation(int cls, IntPtr info, int len, out int ret);
     [DllImport("ntdll.dll")] static extern int NtQueryObject(IntPtr handle, int cls, IntPtr info, int len, out int rl);
@@ -122,6 +259,43 @@ public class MainForm : Form
     const uint PROCESS_DUP_HANDLE = 0x0040;
     const uint DUPLICATE_CLOSE_SOURCE = 0x0001, DUPLICATE_SAME_ACCESS = 0x0002;
 
+    // ---------- 应用表 ----------
+    static List<AppDef> Apps = new List<AppDef>();
+
+    static MainForm()
+    {
+        Apps.Add(new AppDef
+        {
+            Key = "wechat", Display = "微信",
+            Procs = new string[] { "Weixin", "WeChat" },
+            Classes = new string[] { "QWindowIcon", "WeChatMainWndForPC", "WeChatMainWndForPC2" },
+            Titles = null,
+            Color = Color.FromArgb(7, 193, 96),
+            ExeNames = new string[] { "Weixin.exe", "WeChat.exe" },
+            RegWords = new string[] { "微信", "Weixin", "WeChat" }
+        });
+        Apps.Add(new AppDef
+        {
+            Key = "wecom", Display = "企业微信",
+            Procs = new string[] { "WXWork" },
+            Classes = new string[] { "WeWorkWindow" },
+            Titles = null,
+            Color = Color.FromArgb(43, 110, 230),
+            ExeNames = new string[] { "WXWork.exe" },
+            RegWords = new string[] { "企业微信", "WeCom", "WXWork" }
+        });
+        Apps.Add(new AppDef
+        {
+            Key = "feishu", Display = "飞书",
+            Procs = new string[] { "Feishu" },
+            Classes = new string[] { "Chrome_WidgetWin_1" },
+            Titles = new string[] { "飞书", "Lark", "Feishu" },
+            Color = Color.FromArgb(51, 112, 255),
+            ExeNames = new string[] { "Feishu.exe", "Lark.exe" },
+            RegWords = new string[] { "飞书", "Feishu", "Lark" }
+        });
+    }
+
     // ---------- UI ----------
     FlowLayoutPanel flow;
     Label lblCount, lblHint;
@@ -130,15 +304,18 @@ public class MainForm : Form
     Dictionary<IntPtr, Card> cards = new Dictionary<IntPtr, Card>();
     List<WinInfo> lastInfos = new List<WinInfo>();
     static Dictionary<int, IntPtr> lastHwnd = new Dictionary<int, IntPtr>();
-    static Dictionary<IntPtr, Size> lastSize = new Dictionary<IntPtr, Size>();  // 每个窗口最后一次的正常尺寸
-    // 面板抢到焦点之前，谁是前台窗口。点卡片时用它判断"这次点击是切换还是收起"
+    static Dictionary<IntPtr, Size> lastSize = new Dictionary<IntPtr, Size>();
     static volatile IntPtr prevFore = IntPtr.Zero;
     static IntPtr lastSampleFg = IntPtr.Zero;
-    static IntPtr lastShown = IntPtr.Zero;   // 最近一次被本工具切到前面的窗口
+    static IntPtr lastShown = IntPtr.Zero;
     volatile bool wantRefresh = true;
     volatile bool closingAll = false;
-    string wechatPath;
-    static string dumpPath;
+    string dumpPath;
+    bool realExit = false;
+
+    // 微信 pid -> 账号数据目录名，缓存 4 秒
+    static Dictionary<int, string> acctCache = new Dictionary<int, string>();
+    static DateTime acctAt = DateTime.MinValue;
 
     public MainForm()
     {
@@ -170,10 +347,10 @@ public class MainForm : Form
         top.Controls.Add(lblCount);
 
         btnNew = new Button();
-        btnNew.Text = "新开一个微信";
-        btnNew.Size = new Size(112, 30);
+        btnNew.Text = "新开 / 打开 ▾";
+        btnNew.Size = new Size(104, 30);
         btnNew.FlatStyle = FlatStyle.Flat;
-        btnNew.Click += delegate { OnNewInstance(); };
+        btnNew.Click += delegate { ShowLaunchMenu(btnNew); };
         top.Controls.Add(btnNew);
 
         btnRefresh = new Button();
@@ -186,10 +363,10 @@ public class MainForm : Form
         top.Resize += delegate
         {
             btnRefresh.Location = new Point(top.Width - 78, 12);
-            btnNew.Location = new Point(top.Width - 200, 12);
+            btnNew.Location = new Point(top.Width - 196, 12);
         };
         btnRefresh.Location = new Point(622, 12);
-        btnNew.Location = new Point(500, 12);
+        btnNew.Location = new Point(504, 12);
 
         flow = new FlowLayoutPanel();
         flow.Dock = DockStyle.Fill;
@@ -203,16 +380,15 @@ public class MainForm : Form
         bottom.Height = 34;
         bottom.BackColor = Color.White;
         Controls.Add(bottom);
-        Controls.Add(top);   // 最后添加，保证上下工具条先占位，填充区只吃剩余空间
+        Controls.Add(top);
 
         lblHint = new Label();
-        lblHint.Text = "点卡片：切到那个微信；再点一次：把它收进任务栏。快捷键 Ctrl+Alt+1~9 同理。";
+        lblHint.Text = "点卡片切过去，再点一次收起。快捷键 Ctrl+Alt+1~9。微信 / 企业微信 / 飞书 统一管理。";
         lblHint.ForeColor = Color.Gray;
         lblHint.Location = new Point(14, 8);
         lblHint.AutoSize = true;
         bottom.Controls.Add(lblHint);
 
-        // tray
         tray = new NotifyIcon();
         try { tray.Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath); }
         catch { tray.Icon = SystemIcons.Application; }
@@ -220,20 +396,26 @@ public class MainForm : Form
         tray.Visible = true;
         ContextMenuStrip menu = new ContextMenuStrip();
         menu.Items.Add("显示面板", null, delegate { ShowMe(); });
-        menu.Items.Add("新开一个微信", null, delegate { OnNewInstance(); });
+        menu.Items.Add("新开一个微信", null, delegate { Launch(Apps[0], true); });
+        menu.Items.Add("打开企业微信", null, delegate { Launch(Apps[1], false); });
+        menu.Items.Add("打开飞书", null, delegate { Launch(Apps[2], false); });
         menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add("退出", null, delegate { realExit = true; Close(); });
         tray.ContextMenuStrip = menu;
         tray.DoubleClick += delegate { ShowMe(); };
 
-        wechatPath = FindWechat();
         for (int i = 0; i < 9; i++) RegisterHotKey(Handle, 100 + i, MOD_CONTROL | MOD_ALT, (uint)('1' + i));
 
         Thread th = new Thread(ScanLoop);
         th.IsBackground = true;
         th.Start();
 
-        // 记录"面板抢焦点之前是谁在前台"，用于卡片点击的切换/收起判断
+        // 有新消息时卡片背景闪烁
+        System.Windows.Forms.Timer flash = new System.Windows.Forms.Timer();
+        flash.Interval = 420;
+        flash.Tick += delegate { FlashTick(); };
+        flash.Start();
+
         Activated += delegate { SampleForeground(); };
         Thread fg = new Thread(ForegroundLoop);
         fg.IsBackground = true;
@@ -259,15 +441,46 @@ public class MainForm : Form
         }
     }
 
-    // 点卡片：目标窗口本来就在最前 → 收起它；否则切过去
+    // ---------- 卡片点击：切过去 / 再点收起 ----------
+    // 未读提示：卡片底色在浅橙 / 白之间闪，点开卡片即停
+    void FlashTick()
+    {
+        if (IsDisposed) return;
+        DateTime now = DateTime.Now;
+        foreach (KeyValuePair<IntPtr, Card> kv in cards)
+        {
+            Card c = kv.Value;
+            bool live = now < c.FlashUntil;
+            if (!live)
+            {
+                if (c.FlashOn) { c.FlashOn = false; c.BackColor = Color.White; c.Tip.Text = "点击切换"; }
+                continue;
+            }
+            c.FlashOn = !c.FlashOn;
+            c.BackColor = c.FlashOn ? Color.FromArgb(255, 238, 214) : Color.White;
+            c.Tip.Text = c.FlashOn ? "● 新消息" : "○ 新消息";
+            c.Tip.ForeColor = Color.FromArgb(226, 54, 54);
+            c.Tip.Invalidate();
+        }
+    }
+
+    void ClearFlash(IntPtr hwnd)
+    {
+        Card c;
+        if (cards.TryGetValue(hwnd, out c))
+        {
+            c.FlashUntil = DateTime.MinValue;
+            c.FlashOn = false;
+            c.BackColor = Color.White;
+        }
+    }
+
     void ToggleWindow(IntPtr hwnd)
     {
+        ClearFlash(hwnd);
         if (!IsWindow(hwnd)) { wantRefresh = true; return; }
-
         bool visible = IsWindowVisible(hwnd);
         bool iconic = IsIconic(hwnd);
-
-        // 最小化到任务栏的窗口、或者正被我们面板挡住前台的窗口，都算"已展示"→ 收起
         if (visible && !iconic && (hwnd == prevFore || (hwnd == lastShown && prevFore == Handle)))
         {
             MinimizeWindow(hwnd);
@@ -278,19 +491,15 @@ public class MainForm : Form
         prevFore = hwnd;
     }
 
-    static bool IconicForegroundOf(IntPtr hwnd) { return GetForegroundWindow() == hwnd; }
-
     void MinimizeWindow(IntPtr hwnd)
     {
         PostMessage(hwnd, WM_SYSCOMMAND, (IntPtr)SC_MINIMIZE, IntPtr.Zero);
         ShowWindow(hwnd, SW_MINIMIZE);
         if (lastShown == hwnd) lastShown = IntPtr.Zero;
-        lblHint.Text = "已收起这个微信窗口（再点一次卡片就会拉回来）。";
+        lblHint.Text = "已收起这个窗口（再点一次卡片就会拉回来）。";
         lblHint.ForeColor = Color.FromArgb(90, 90, 90);
         wantRefresh = true;
     }
-
-    bool realExit = false;
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
@@ -302,7 +511,6 @@ public class MainForm : Form
             return;
         }
         tray.Visible = false;
-        UnregisterHotKey(Handle, 0);
         for (int i = 0; i < 9; i++) UnregisterHotKey(Handle, 100 + i);
         base.OnFormClosing(e);
     }
@@ -314,9 +522,7 @@ public class MainForm : Form
         Activate();
     }
 
-    // ---------- window enumeration ----------
-    // 按窗口类名识别微信主窗口：最小化到托盘时窗口仍在，只是被挪到 -32000 且尺寸变 160x28，
-    // 所以绝不能用"可见 + 大于 200x200"来筛，否则最小化后整张卡片就消失。
+    // ---------- 窗口识别 ----------
     static string ClassNameOf(IntPtr h)
     {
         StringBuilder sb = new StringBuilder(256);
@@ -324,13 +530,25 @@ public class MainForm : Form
         return sb.ToString();
     }
 
-    static bool IsWechatMain(IntPtr h)
+    static bool ClassMatches(AppDef app, string cls)
     {
-        string c = ClassNameOf(h);
-        return c.Contains("QWindowIcon") || c == "WeChatMainWndForPC" || c == "WeChatMainWndForPC2";
+        foreach (string c in app.Classes)
+        {
+            if (c == "QWindowIcon") { if (cls.Contains("QWindowIcon")) return true; }
+            else if (cls == c) return true;
+        }
+        return false;
     }
 
-    static List<IntPtr> WindowsOf(int pid)
+    static bool IsAppMain(AppDef app, IntPtr h, string title)
+    {
+        if (!ClassMatches(app, ClassNameOf(h))) return false;
+        if (app.Titles == null) return true;
+        foreach (string t in app.Titles) if (title == t) return true;
+        return false;
+    }
+
+    static List<IntPtr> WindowsOf(int pid, AppDef app)
     {
         List<IntPtr> list = new List<IntPtr>();
         EnumWindows(delegate(IntPtr h, IntPtr l)
@@ -338,11 +556,23 @@ public class MainForm : Form
             uint p;
             GetWindowThreadProcessId(h, out p);
             if ((int)p != pid) return true;
-            if (!IsWechatMain(h)) return true;
+            StringBuilder sb = new StringBuilder(256);
+            GetWindowText(h, sb, 256);
+            if (!IsAppMain(app, h, sb.ToString())) return true;
             list.Add(h);
             return true;
         }, IntPtr.Zero);
         return list;
+    }
+
+    // 被收进托盘：窗口被挪到屏幕外或被压成小条（此时内容已被卸载，不能外部唤起）
+    static bool IsParked(IntPtr h)
+    {
+        if (IsIconic(h)) return false;
+        RECT r;
+        if (!GetWindowRect(h, out r)) return false;
+        int w = r.R - r.L, hh = r.B - r.T;
+        return r.L <= -30000 || r.T <= -30000 || w <= 200 || hh <= 60;
     }
 
     static Bitmap GrabWindow(IntPtr h, out int w, out int hh)
@@ -364,7 +594,7 @@ public class MainForm : Form
             }
         }
         catch { b.Dispose(); return null; }
-        if (IsFlat(b)) { b.Dispose(); return null; }   // 抓成纯黑/纯白说明这张图没内容，别覆盖上一张
+        if (IsFlat(b)) { b.Dispose(); return null; }
         return b;
     }
 
@@ -381,6 +611,49 @@ public class MainForm : Form
                 if (Math.Abs(c.R - first.R) + Math.Abs(c.G - first.G) + Math.Abs(c.B - first.B) < 12) same++;
             }
         return total > 0 && same * 100 / total > 88;
+    }
+
+    // 微信：pid -> xwechat_files 下的账号目录（用 RestartManager 查谁占着 login_configv2）
+    static Dictionary<int, string> WechatAccounts()
+    {
+        if (acctCache.Count > 0 && (DateTime.Now - acctAt).TotalSeconds < 4) return acctCache;
+        Dictionary<int, string> map = new Dictionary<int, string>();
+        try
+        {
+            string baseDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "xwechat_files");
+            if (Directory.Exists(baseDir))
+            {
+                string[] probeRel = new string[] { @"config\login_configv2", @"config\login_config", @"db_storage\session\session.db" };
+                foreach (string dir in Directory.GetDirectories(baseDir))
+                {
+                    string name = Path.GetFileName(dir);
+                    if (string.Equals(name, "all_users", StringComparison.OrdinalIgnoreCase)) continue;
+                    if (string.Equals(name, "Backup", StringComparison.OrdinalIgnoreCase)) continue;
+                    string probe = null;
+                    foreach (string rel in probeRel)
+                    {
+                        string p = Path.Combine(dir, rel);
+                        if (File.Exists(p)) { probe = p; break; }
+                    }
+                    if (probe == null) continue;
+                    foreach (int pid in RM.Who(probe)) map[pid] = name;
+                }
+            }
+        }
+        catch { }
+        acctCache = map;
+        acctAt = DateTime.Now;
+        return map;
+    }
+
+    // liuyanyong0914_951f -> liuyanyong0914 ；wxid_xxx_0fc4 -> 未设微信号
+    static string AliasOf(string dir)
+    {
+        string s = dir;
+        int u = s.LastIndexOf('_');
+        if (u > 0 && s.Length - u - 1 == 4) s = s.Substring(0, u);
+        if (s.StartsWith("wxid_", StringComparison.OrdinalIgnoreCase)) return "未设微信号";
+        return s;
     }
 
     void ScanLoop()
@@ -402,80 +675,107 @@ public class MainForm : Form
     void ScanOnce()
     {
         List<WinInfo> infos = new List<WinInfo>();
-        string[] names = new string[] { "Weixin", "WeChat" };
-        HashSet<int> pids = new HashSet<int>();
-        foreach (string nm in names)
+        Dictionary<int, string> acct = WechatAccounts();
+
+        foreach (AppDef app in Apps)
         {
-            foreach (Process p in Process.GetProcessesByName(nm))
+            foreach (string nm in app.Procs)
             {
-                try
+                Process[] ps;
+                try { ps = Process.GetProcessesByName(nm); } catch { continue; }
+                foreach (Process p in ps)
                 {
-                    DateTime started = DateTime.MinValue;
-                    try { started = p.StartTime; } catch { }
-                    IntPtr best = IntPtr.Zero;
-                    int bestArea = -1;
-                    List<IntPtr> wins = WindowsOf(p.Id);
-
-                    // 优先沿用上一次识别到的窗口句柄，避免最小化/还原时在候选窗口间来回跳
-                    IntPtr last = lastHwnd.ContainsKey(p.Id) ? lastHwnd[p.Id] : IntPtr.Zero;
-                    if (last != IntPtr.Zero && wins.Contains(last)) best = last;
-
-                    if (best == IntPtr.Zero)
+                    try
                     {
-                        foreach (IntPtr h in wins)
+                        DateTime started = DateTime.MinValue;
+                        try { started = p.StartTime; } catch { }
+                        IntPtr best = IntPtr.Zero;
+                        int bestArea = -1;
+                        List<IntPtr> wins = WindowsOf(p.Id, app);
+                        if (wins.Count == 0) continue;
+
+                        IntPtr last = lastHwnd.ContainsKey(p.Id) ? lastHwnd[p.Id] : IntPtr.Zero;
+                        if (last != IntPtr.Zero && wins.Contains(last)) best = last;
+
+                        if (best == IntPtr.Zero)
                         {
-                            RECT r;
-                            if (!GetWindowRect(h, out r)) continue;
-                            int w = r.R - r.L, hh = r.B - r.T;
-                            int area = w * hh;
-                            if (area > bestArea) { bestArea = area; best = h; }
+                            foreach (IntPtr h in wins)
+                            {
+                                RECT r;
+                                if (!GetWindowRect(h, out r)) continue;
+                                int area = (r.R - r.L) * (r.B - r.T);
+                                if (area > bestArea) { bestArea = area; best = h; }
+                            }
                         }
-                    }
-                    if (best == IntPtr.Zero) continue;
-                    lastHwnd[p.Id] = best;
-                    pids.Add(p.Id);
+                        if (best == IntPtr.Zero) continue;
+                        lastHwnd[p.Id] = best;
 
-                    // 记录正常尺寸，供从托盘还原时兜底
-                    RECT gb;
-                    if (GetWindowRect(best, out gb))
-                    {
-                        int bw = gb.R - gb.L, bh = gb.B - gb.T;
-                        if (!IsIconic(best) && IsWindowVisible(best) && bw >= 400 && bh >= 300 && gb.L > -30000)
-                            lastSize[best] = new Size(bw, bh);
-                    }
+                        RECT gb;
+                        if (GetWindowRect(best, out gb))
+                        {
+                            int bw = gb.R - gb.L, bh = gb.B - gb.T;
+                            if (!IsIconic(best) && IsWindowVisible(best) && bw >= 400 && bh >= 300 && gb.L > -30000)
+                                lastSize[best] = new Size(bw, bh);
+                        }
 
-                    WinInfo wi = new WinInfo();
-                    wi.Hwnd = best;
-                    wi.Pid = p.Id;
-                    wi.Started = started;
-                    StringBuilder sb = new StringBuilder(256);
-                    GetWindowText(best, sb, 256);
-                    wi.Title = sb.ToString();
-                    wi.Minimized = IsIconic(best);
-                    wi.InTray = !IsWindowVisible(best);
-                    int cw, ch;
-                    wi.Raw = GrabWindow(best, out cw, out ch);
-                    wi.W = cw; wi.H = ch;
-                    infos.Add(wi);
+                        WinInfo wi = new WinInfo();
+                        wi.Hwnd = best;
+                        wi.Pid = p.Id;
+                        wi.Started = started;
+                        wi.AppKey = app.Key;
+                        wi.AppDisplay = app.Display;
+                        StringBuilder sb = new StringBuilder(256);
+                        GetWindowText(best, sb, 256);
+                        wi.Title = sb.ToString();
+                        wi.Minimized = IsIconic(best);
+                        wi.InTray = (!IsWindowVisible(best)) || IsParked(best);
+
+                        if (app.Key == "wechat")
+                        {
+                            string dir;
+                            if (acct.TryGetValue(p.Id, out dir))
+                            {
+                                wi.AccountKey = "wechat|" + dir;
+                                wi.AccountDir = dir;
+                                wi.AutoName = AliasOf(dir);
+                                wi.DbStamp = DbStampOf(dir);
+                            }
+                            else { wi.AccountKey = "wechat|pid" + p.Id; wi.AutoName = "微信"; }
+                        }
+                        else if (app.Key == "wecom") { wi.AccountKey = "wecom|pid" + p.Id; wi.AutoName = "企业微信"; }
+                        else { wi.AccountKey = "feishu|pid" + p.Id; wi.AutoName = "飞书"; }
+
+                        int cw, ch;
+                        wi.Raw = GrabWindow(best, out cw, out ch);
+                        wi.W = cw; wi.H = ch;
+                        if (wi.Raw != null && app.Key == "wechat") wi.Unread = CountUnreadRed(wi.Raw);
+                        infos.Add(wi);
+                    }
+                    catch { }
                 }
-                catch { }
             }
         }
-        infos.Sort(delegate(WinInfo a, WinInfo b) { return a.Started.CompareTo(b.Started); });
+
+        // 同一应用内按启动时间排序，卡片顺序稳定
+        infos.Sort(delegate(WinInfo a, WinInfo b)
+        {
+            int k = string.Compare(a.AppKey, b.AppKey);
+            if (k != 0) return k;
+            return a.Started.CompareTo(b.Started);
+        });
 
         if (closingAll) return;
         try { BeginInvoke(new Action(delegate { Apply(infos); })); }
         catch { }
     }
 
-    // ---------- UI update ----------
+    // ---------- UI 刷新 ----------
     void Apply(List<WinInfo> infos)
     {
         if (IsDisposed) return;
 
         HashSet<IntPtr> alive = new HashSet<IntPtr>();
         foreach (WinInfo i in infos) alive.Add(i.Hwnd);
-
         List<IntPtr> dead = new List<IntPtr>();
         foreach (KeyValuePair<IntPtr, Card> kv in cards)
             if (!alive.Contains(kv.Key)) dead.Add(kv.Key);
@@ -485,12 +785,33 @@ public class MainForm : Form
             cards.Remove(h);
             flow.Controls.Remove(c);
             if (c.Pic.Image != null) { Image im = c.Pic.Image; c.Pic.Image = null; im.Dispose(); }
+            if (c.Avatar != null) { c.Avatar.Dispose(); c.Avatar = null; }
             c.Dispose();
+        }
+
+        // 先算好每张卡显示的标题（自定义 > 自动），同名时加序号
+        List<string> titles = new List<string>();
+        foreach (WinInfo i in infos)
+        {
+            string custom = Names.Get(i.AccountKey);
+            titles.Add(string.IsNullOrEmpty(custom) ? i.AutoName : custom);
+        }
+        for (int a = 0; a < titles.Count; a++)
+        {
+            int same = 0, total = 0;
+            for (int b = 0; b < titles.Count; b++)
+            {
+                if (titles[b] != titles[a]) continue;
+                total++;
+                if (b <= a) same++;
+            }
+            if (total > 1) titles[a] = titles[a] + " " + same;
         }
 
         int idx = 0;
         foreach (WinInfo i in infos)
         {
+            string title = titles[idx];
             idx++;
             Card c;
             if (!cards.ContainsKey(i.Hwnd))
@@ -498,53 +819,72 @@ public class MainForm : Form
                 c = new Card();
                 c.Hwnd = i.Hwnd;
                 c.Pid = i.Pid;
-                c.Num.Text = "微信 " + idx;
+                c.AccountKey = i.AccountKey;
+                c.Num.Text = title;
                 IntPtr hw = i.Hwnd;
+                Card cc = c;
                 c.Click += delegate { ToggleWindow(hw); };
                 c.Pic.Click += delegate { ToggleWindow(hw); };
                 c.Num.Click += delegate { ToggleWindow(hw); };
                 c.Sub.Click += delegate { ToggleWindow(hw); };
                 c.Tip.Click += delegate { ToggleWindow(hw); };
-                c.MouseEnter += delegate { c.BackColor = Color.FromArgb(250, 250, 251); };
-                c.MouseLeave += delegate { c.BackColor = Color.White; };
+                c.MouseEnter += delegate { cc.BackColor = Color.FromArgb(250, 250, 251); };
+                c.MouseLeave += delegate { cc.BackColor = Color.White; };
+
                 ContextMenuStrip cm = new ContextMenuStrip();
                 cm.Items.Add("切换到该窗口 / 收起该窗口", null, delegate { ToggleWindow(hw); });
+                cm.Items.Add("重命名这张卡片…", null, delegate { RenameCard(cc); });
                 cm.Items.Add("收回任务栏", null, delegate { MinimizeWindow(hw); });
+                cm.Items.Add(new ToolStripSeparator());
                 cm.Items.Add("关闭该窗口", null, delegate { CloseOne(hw); });
                 c.ContextMenuStrip = cm;
                 c.Pic.ContextMenuStrip = cm;
-                // 没有画面时（最小化/托盘/还没抓过图）在缩略图区给个提示
+
+                // 头像角标
+                c.AvatarBox.Paint += delegate(object s, PaintEventArgs e)
+                {
+                    if (cc.Avatar == null) return;
+                    e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                    DrawAvatar(e.Graphics, cc.Avatar, new Rectangle(0, 0, cc.AvatarBox.Width, cc.AvatarBox.Height));
+                };
+                c.AvatarBox.Click += delegate { ToggleWindow(hw); };
+
                 c.Pic.Paint += delegate(object s, PaintEventArgs e)
                 {
-                    if (c.Pic.Image != null) return;
-                    e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-                    using (SolidBrush br = new SolidBrush(Color.FromArgb(150, 155, 165)))
-                    using (Font f = new Font("Microsoft YaHei UI", 9f))
+                    if (cc.Pic.Image == null)
                     {
-                        StringFormat sf = new StringFormat();
-                        sf.Alignment = StringAlignment.Center;
-                        sf.LineAlignment = StringAlignment.Center;
-                        e.Graphics.DrawString("暂无画面\n点一下切过去就有了", f, br,
-                            new RectangleF(0, 0, c.Pic.Width, c.Pic.Height), sf);
+                        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+                        using (SolidBrush br = new SolidBrush(Color.FromArgb(150, 155, 165)))
+                        using (Font f = new Font("Microsoft YaHei UI", 9f))
+                        {
+                            StringFormat sf = new StringFormat();
+                            sf.Alignment = StringAlignment.Center;
+                            sf.LineAlignment = StringAlignment.Center;
+                            e.Graphics.DrawString("暂无画面\n点一下切过去就有了", f, br,
+                                new RectangleF(0, 0, cc.Pic.Width, cc.Pic.Height), sf);
+                        }
                     }
+                    // 账号头像在左上角 Badge 里画（见 AvatarBox.Paint）
                 };
                 cards[i.Hwnd] = c;
                 flow.Controls.Add(c);
             }
-            else
-            {
-                c = cards[i.Hwnd];
-                c.Num.Text = "微信 " + idx;
-            }
+            else c = cards[i.Hwnd];
 
             c.Pid = i.Pid;
-            string sub = i.Title;
-            if (sub.Length == 0) sub = "登录窗口（未进入微信）";
-            if (i.InTray) sub += " · 在托盘（双击托盘图标打开）";
-            else if (i.Minimized) sub += " · 已收起（点击拉回来）";
-            c.Sub.Text = sub + "\r\nPID " + i.Pid;
+            c.AccountKey = i.AccountKey;
+            c.Num.Text = title;
+            Color appColor = Color.FromArgb(32, 32, 32);
+            foreach (AppDef app in Apps) if (app.Key == i.AppKey) appColor = app.Color;
+            c.Num.ForeColor = appColor;
 
-            // 右上角提示跟着状态走：能收起就写"点击最小化"，否则写"点击切换"
+            string sub = i.AppDisplay;
+            if (i.Title.Length == 0) sub += " · 登录窗口";
+            if (i.InTray) sub += " · 在托盘";
+            else if (i.Minimized) sub += " · 已收起（点卡片拉回来）";
+            else sub += " · 显示中";
+            c.Sub.Text = sub + "\r\n" + "PID " + i.Pid;
+
             if (i.InTray)
             {
                 c.Tip.Text = "在托盘";
@@ -552,7 +892,7 @@ public class MainForm : Form
             }
             else if (i.Minimized)
             {
-                c.Tip.Text = "点击拉回来";
+                c.Tip.Text = "点卡片拉回";
                 c.Tip.ForeColor = Color.FromArgb(7, 193, 96);
             }
             else
@@ -561,8 +901,41 @@ public class MainForm : Form
                 c.Tip.ForeColor = Color.FromArgb(240, 130, 30);
             }
 
+            // 判定"有新消息"：红点变多 或 该账号 session.db 刚被写过
+            bool newMsg = false;
+            if (i.Unread >= 0)
+            {
+                if (c.Unread >= 0 && i.Unread > c.Unread + 12) newMsg = true;
+                c.Unread = i.Unread;
+            }
+            if (i.DbStamp != 0)
+            {
+                if (c.DbStamp != 0 && i.DbStamp != c.DbStamp) newMsg = true;
+                c.DbStamp = i.DbStamp;
+            }
+            // 正在看这个窗口就不闪，免得吵
+            if (newMsg && GetForegroundWindow() != i.Hwnd) c.FlashUntil = DateTime.Now.AddSeconds(15);
+            // 闪烁期间右上角让位给"新消息"
+            if (DateTime.Now < c.FlashUntil)
+            {
+                c.Tip.Text = c.FlashOn ? "● 新消息" : "○ 新消息";
+                c.Tip.ForeColor = Color.FromArgb(226, 54, 54);
+            }
+
             if (i.Raw != null)
             {
+                if (i.AppKey == "wechat")
+                {
+                    Bitmap av = CropAvatar(i.Raw);
+                    if (av != null)
+                    {
+                        if (c.Avatar != null) c.Avatar.Dispose();
+                        c.Avatar = av;
+                        c.AvatarBox.Visible = true;
+                        c.AvatarBox.BringToFront();
+                        c.AvatarBox.Invalidate();
+                    }
+                }
                 Bitmap scaled = FitImage(i.Raw, c.Pic.Width, c.Pic.Height);
                 Image old = c.Pic.Image;
                 c.Pic.Image = scaled;
@@ -574,9 +947,20 @@ public class MainForm : Form
                 flow.Controls.SetChildIndex(c, idx - 1);
         }
 
-        lblCount.Text = "已管理 " + infos.Count + " 个微信窗口 · 列表每 2.5 秒自动刷新";
+        lblCount.Text = "已管理 " + infos.Count + " 个窗口（微信 / 企业微信 / 飞书）· 每 2.5 秒自动刷新";
         lastInfos = infos;
         if (dumpPath != null) DumpControls();
+    }
+
+    void RenameCard(Card c)
+    {
+        string cur = c.Num.Text;
+        using (RenameDialog d = new RenameDialog(cur, c.AccountKey))
+        {
+            if (d.ShowDialog(this) != DialogResult.OK) return;
+            Names.Set(c.AccountKey, d.Value);
+        }
+        wantRefresh = true;
     }
 
     void DumpControls()
@@ -598,6 +982,75 @@ public class MainForm : Form
         catch { }
     }
 
+    // 账号 session.db 的写入指纹：来新消息/会话更新时它会变（窗口最小化、收托盘也照样在写）
+    static long DbStampOf(string accountDir)
+    {
+        try
+        {
+            string p = Path.Combine(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "xwechat_files"),
+                accountDir, @"db_storage\session\session.db");
+            if (!File.Exists(p)) return 0;
+            FileInfo fi = new FileInfo(p);
+            return fi.LastWriteTimeUtc.Ticks / TimeSpan.TicksPerSecond + fi.Length;
+        }
+        catch { return 0; }
+    }
+
+    // 数一数左侧竖栏里的红色未读标记（微信红 #FA5151）
+    static int CountUnreadRed(Bitmap b)
+    {
+        int xmax = (int)(b.Width * 0.08);
+        int ystart = (int)(b.Height * 0.04);
+        int cnt = 0;
+        for (int y = ystart; y < b.Height; y += 2)
+            for (int x = 0; x < xmax; x += 2)
+            {
+                Color c = b.GetPixel(x, y);
+                if (c.R > 190 && c.G < 110 && c.B < 110 && (c.R - c.G) > 90) cnt++;
+            }
+        return cnt;
+    }
+
+    // 从微信窗口画面左上角裁出账号头像（按比例取，适配不同 DPI/窗口尺寸）
+    static Bitmap CropAvatar(Bitmap raw)
+    {
+        try
+        {
+            int w = raw.Width, h = raw.Height;
+            // 实测基准：1019x720 的微信 4.x 窗口里，头像在 (20,40)、边长 34；其它尺寸按比例缩放
+            double k = w / 1019.0;
+            int ax = (int)(20 * k);
+            int ay = (int)(40 * k);
+            int asz = (int)(34 * k);
+            if (asz < 14) return null;
+            Rectangle r = new Rectangle(ax, ay, asz, asz);
+            if (r.Right > w || r.Bottom > h) return null;
+            return raw.Clone(r, raw.PixelFormat);
+        }
+        catch { return null; }
+    }
+
+    static void DrawAvatar(Graphics g, Image img, Rectangle r)
+    {
+        int d = Math.Max(4, Math.Min(r.Width, r.Height) / 4);
+        using (GraphicsPath gp = new GraphicsPath())
+        {
+            gp.AddArc(r.X, r.Y, d, d, 180, 90);
+            gp.AddArc(r.Right - d, r.Y, d, d, 270, 90);
+            gp.AddArc(r.Right - d, r.Bottom - d, d, d, 0, 90);
+            gp.AddArc(r.X, r.Bottom - d, d, d, 90, 90);
+            gp.CloseFigure();
+            using (SolidBrush bg = new SolidBrush(Color.White)) g.FillPath(bg, gp);
+            Rectangle inner = new Rectangle(r.X + 2, r.Y + 2, r.Width - 4, r.Height - 4);
+            Region old = g.Clip;
+            g.SetClip(gp);
+            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+            g.DrawImage(img, inner);
+            g.Clip = old;
+            using (Pen pen = new Pen(Color.White, 2f)) g.DrawPath(pen, gp);
+        }
+    }
+
     Bitmap FitImage(Bitmap src, int bw, int bh)
     {
         Bitmap dst = new Bitmap(bw, bh);
@@ -612,30 +1065,23 @@ public class MainForm : Form
         return dst;
     }
 
-    // ---------- activation ----------
+    // ---------- 唤起 ----------
     void ActivateWindow(IntPtr hwnd)
     {
-        if (!IsWindow(hwnd))
+        if (!IsWindow(hwnd)) { wantRefresh = true; return; }
+        if (!IsWindowVisible(hwnd) || IsParked(hwnd))
         {
-            wantRefresh = true;
-            return;
-        }
-        if (!IsWindowVisible(hwnd))
-        {
-            // 微信"收进托盘"时会把窗口内容卸载掉，只剩一个空壳（实测：PrintWindow 抓到纯白）。
-            // 外部程序 ShowWindow/SC_RESTORE 只能把这个空壳拉出来，微信之后也不会自己重绘，
-            // 屏幕上就是一个大白框 —— 所以这里坚决不碰窗口，改提示用户走微信自己的托盘入口。
+            // 收进托盘的窗口内容已被卸载，外部 ShowWindow 只能拉出空壳（实测纯白且不会重绘）
             ShowMe();
-            lblHint.Text = "这个微信号收在托盘里：外部唤起会得到白屏（微信的限制）。请双击右下角托盘里的微信图标打开它。";
+            lblHint.Text = "这个窗口收在托盘里：外部唤起会得到白屏（软件本身的限制）。请点右下角托盘里的图标打开它。";
             lblHint.ForeColor = Color.FromArgb(200, 60, 40);
-            tray.ShowBalloonTip(3000, "微信在托盘里",
-                "该微信号已收进托盘，外部唤起只会得到白屏。请双击右下角托盘里的微信图标打开。",
+            tray.ShowBalloonTip(3000, "窗口在托盘里",
+                "该窗口已收进托盘，外部唤起只会得到白屏。请点右下角托盘里的图标打开。",
                 ToolTipIcon.Info);
             return;
         }
         if (IsIconic(hwnd))
         {
-            // 任务栏最小化是正常最小化，走系统还原即可（和点任务栏按钮同一个动作）
             PostMessage(hwnd, WM_SYSCOMMAND, (IntPtr)SC_RESTORE, IntPtr.Zero);
             ShowWindow(hwnd, SW_RESTORE);
             Thread.Sleep(120);
@@ -658,13 +1104,12 @@ public class MainForm : Form
                 }
             }
         }
-        else ShowWindow(hwnd, 5); // SW_SHOW
+        else ShowWindow(hwnd, 5);
 
-        uint fgPid;
         IntPtr fg = GetForegroundWindow();
+        uint fgPid, dummy;
         uint fgThread = GetWindowThreadProcessId(fg, out fgPid);
         uint myThread = GetCurrentThreadId();
-        uint dummy;
         uint targetThread = GetWindowThreadProcessId(hwnd, out dummy);
 
         AttachThreadInput(myThread, fgThread, true);
@@ -676,18 +1121,15 @@ public class MainForm : Form
 
         if (GetForegroundWindow() != hwnd)
         {
-            // fallback: 模拟一次 ALT 键解锁前台权限
             keybd_event(0x12, 0, 0, UIntPtr.Zero);
             keybd_event(0x12, 0, 2, UIntPtr.Zero);
             SetForegroundWindow(hwnd);
         }
     }
 
-    [DllImport("user32.dll")] static extern void keybd_event(byte vk, byte scan, uint flags, UIntPtr extra);
-
     void CloseOne(IntPtr hwnd)
     {
-        DialogResult r = MessageBox.Show("确定要关闭这个微信窗口吗？该窗口所在的微信进程会退出。",
+        DialogResult r = MessageBox.Show("确定要关闭这个窗口吗？该窗口所在的程序进程会退出。",
             "关闭窗口", MessageBoxButtons.OKCancel, MessageBoxIcon.Question);
         if (r != DialogResult.OK) return;
         PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
@@ -696,7 +1138,7 @@ public class MainForm : Form
 
     protected override void WndProc(ref Message m)
     {
-        if (m.Msg == 0x0312) // WM_HOTKEY
+        if (m.Msg == 0x0312)
         {
             int id = m.WParam.ToInt32() - 100;
             if (id >= 0 && id < 9 && id < lastInfos.Count)
@@ -706,19 +1148,41 @@ public class MainForm : Form
         base.WndProc(ref m);
     }
 
-    // ---------- new instance ----------
-    void OnNewInstance()
+    // ---------- 启动 / 多开 ----------
+    void ShowLaunchMenu(Control anchor)
     {
-        if (string.IsNullOrEmpty(wechatPath) || !File.Exists(wechatPath))
+        ContextMenuStrip m = new ContextMenuStrip();
+        m.Items.Add("新开一个微信（多开）", null, delegate { Launch(Apps[0], true); });
+        m.Items.Add("打开企业微信", null, delegate { Launch(Apps[1], false); });
+        m.Items.Add("打开飞书", null, delegate { Launch(Apps[2], false); });
+        m.Items.Add(new ToolStripSeparator());
+        m.Items.Add("刷新列表", null, delegate { wantRefresh = true; });
+        m.Show(anchor, new Point(0, anchor.Height + 2));
+    }
+
+    void Launch(AppDef app, bool multi)
+    {
+        string exe = ResolveExe(app);
+        if (string.IsNullOrEmpty(exe) || !File.Exists(exe))
         {
-            wechatPath = FindWechat();
-            if (string.IsNullOrEmpty(wechatPath) || !File.Exists(wechatPath))
-            {
-                MessageBox.Show("未能定位微信程序，请把 Weixin.exe 放到默认安装目录，或联系开发者增加手动指定。",
-                    "找不到微信", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                return;
-            }
+            MessageBox.Show("没有找到 " + app.Display + " 的程序位置。请先手动启动一次 " + app.Display + "，或用说明里的方法手动指定。",
+                "找不到程序", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return;
         }
+        if (!multi)
+        {
+            try
+            {
+                ProcessStartInfo psi = new ProcessStartInfo(exe);
+                psi.WorkingDirectory = Path.GetDirectoryName(exe);
+                psi.UseShellExecute = true;
+                Process.Start(psi);
+            }
+            catch { MessageBox.Show("启动 " + app.Display + " 失败。", "启动失败", MessageBoxButtons.OK, MessageBoxIcon.Warning); }
+            wantRefresh = true;
+            return;
+        }
+
         btnNew.Enabled = false;
         btnNew.Text = "启动中…";
         Thread th = new Thread(delegate()
@@ -726,17 +1190,21 @@ public class MainForm : Form
             bool ok = false;
             try
             {
-                List<int> roots = RootPids("Weixin");
-                if (roots.Count == 0) roots = RootPids("WeChat");
+                List<int> roots = new List<int>();
+                foreach (string nm in app.Procs)
+                    foreach (Process p in Process.GetProcessesByName(nm))
+                    {
+                        try { if (p.MainWindowHandle != IntPtr.Zero) roots.Add(p.Id); } catch { }
+                    }
                 foreach (int pid in roots) ReleaseMutexes(pid);
-                ok = StartAndWait(wechatPath);
+                ok = StartAndWait(exe, app);
             }
             catch { }
             BeginInvoke(new Action(delegate()
             {
                 btnNew.Enabled = true;
-                btnNew.Text = "新开一个微信";
-                if (!ok) MessageBox.Show("启动失败，微信可能拒绝了新实例。请稍后重试。", "启动失败",
+                btnNew.Text = "新开 / 打开 ▾";
+                if (!ok) MessageBox.Show("启动失败，" + app.Display + " 可能拒绝了新实例。请稍后重试。", "启动失败",
                     MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 wantRefresh = true;
             }));
@@ -745,18 +1213,7 @@ public class MainForm : Form
         th.Start();
     }
 
-    static List<int> RootPids(string name)
-    {
-        List<int> res = new List<int>();
-        foreach (Process p in Process.GetProcessesByName(name))
-        {
-            try { if (p.MainWindowHandle != IntPtr.Zero) res.Add(p.Id); }
-            catch { }
-        }
-        return res;
-    }
-
-    static bool StartAndWait(string exe)
+    static bool StartAndWait(string exe, AppDef app)
     {
         ProcessStartInfo psi = new ProcessStartInfo(exe);
         psi.WorkingDirectory = Path.GetDirectoryName(exe);
@@ -767,12 +1224,12 @@ public class MainForm : Form
         {
             Thread.Sleep(400);
             try { if (p.HasExited) return false; } catch { return false; }
-            if (WindowsOf(p.Id).Count > 0) return true;
+            if (WindowsOf(p.Id, app).Count > 0) return true;
         }
         return false;
     }
 
-    // ---------- mutex release (same approach validated on WeChat 4.x) ----------
+    // ---------- 互斥体释放（微信 4.x 多开）----------
     static string ReadUniStr(IntPtr p)
     {
         int bytes = Marshal.ReadInt16(p, 0);
@@ -800,8 +1257,7 @@ public class MainForm : Form
     static bool IsSingleInstanceMutex(string name)
     {
         if (name == null) return false;
-        return name.Contains("_Win_User_Identity_Mutex")
-            || name.Contains("Multi_Process_Mutex");
+        return name.Contains("_Win_User_Identity_Mutex") || name.Contains("Multi_Process_Mutex");
     }
 
     static int ReleaseMutexes(int pid)
@@ -844,8 +1300,24 @@ public class MainForm : Form
         return acc;
     }
 
-    static string FindWechat()
+    // ---------- 定位程序 ----------
+    static string ResolveExe(AppDef app)
     {
+        if (!string.IsNullOrEmpty(app.Exe) && File.Exists(app.Exe)) return app.Exe;
+
+        // 1) 正在运行的进程直接拿路径（最可靠）
+        foreach (string nm in app.Procs)
+            foreach (Process pr in Process.GetProcessesByName(nm))
+            {
+                try
+                {
+                    string pth = pr.MainModule.FileName;
+                    if (!string.IsNullOrEmpty(pth) && File.Exists(pth)) { app.Exe = pth; return pth; }
+                }
+                catch { }
+            }
+
+        // 2) 注册表：InstallLocation / DisplayIcon
         List<string> cand = new List<string>();
         try
         {
@@ -863,47 +1335,61 @@ public class MainForm : Form
                         RegistryKey sk = k.OpenSubKey(sn);
                         if (sk == null) continue;
                         string dn = sk.GetValue("DisplayName") as string;
-                        if (dn == null) continue;
-                        if (dn.Contains("企业微信") || dn.Contains("WeCom") || dn.Contains("开发者工具")) continue;
-                        if (!(dn.Contains("微信") || dn.Contains("WeChat") || dn.Contains("Weixin"))) continue;
+                        if (string.IsNullOrEmpty(dn)) continue;
+                        bool hit = false;
+                        foreach (string w in app.RegWords) if (dn.IndexOf(w, StringComparison.OrdinalIgnoreCase) >= 0) { hit = true; break; }
+                        if (!hit) continue;
+                        if (dn.Contains("开发者工具") || dn.Contains("文档转换")) continue;
                         string loc = sk.GetValue("InstallLocation") as string;
                         if (!string.IsNullOrEmpty(loc))
                         {
                             loc = loc.Trim().Trim('"');
-                            cand.Add(Path.Combine(loc, "Weixin.exe"));
-                            cand.Add(Path.Combine(loc, "WeChat.exe"));
+                            foreach (string ex in app.ExeNames) cand.Add(Path.Combine(loc, ex));
+                        }
+                        string icon = sk.GetValue("DisplayIcon") as string;
+                        if (!string.IsNullOrEmpty(icon))
+                        {
+                            icon = icon.Trim();
+                            int comma = icon.LastIndexOf(',');
+                            if (comma > 0) icon = icon.Substring(0, comma);
+                            icon = icon.Trim().Trim('"');
+                            if (icon.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) cand.Add(icon);
                         }
                     }
                 }
         }
         catch { }
 
+        // 3) 常见安装位置
         string pf = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
         string pf86 = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86);
-        cand.Add(Path.Combine(pf, @"Tencent\Weixin\Weixin.exe"));
-        cand.Add(Path.Combine(pf, @"Tencent\WeChat\WeChat.exe"));
-        cand.Add(Path.Combine(pf86, @"Tencent\Weixin\Weixin.exe"));
-        cand.Add(Path.Combine(pf86, @"Tencent\WeChat\WeChat.exe"));
-        foreach (string p in cand) if (File.Exists(p)) return p;
-
-        foreach (string nm in new string[] { "Weixin", "WeChat" })
-            foreach (Process pr in Process.GetProcessesByName(nm))
+        string lad = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        string[] rootsAll = new string[] { pf, pf86, "D:\\Program Files", "D:\\Program Files (x86)", lad, Path.Combine(lad, "Programs") };
+        foreach (string r in rootsAll)
+        {
+            if (string.IsNullOrEmpty(r)) continue;
+            foreach (string ex in app.ExeNames)
             {
-                try { if (File.Exists(pr.MainModule.FileName)) return pr.MainModule.FileName; }
-                catch { }
+                cand.Add(Path.Combine(r, Path.GetFileNameWithoutExtension(ex) + "\\" + ex));
+                cand.Add(Path.Combine(r, "Tencent\\" + Path.GetFileNameWithoutExtension(ex) + "\\" + ex));
+                cand.Add(Path.Combine(r, Path.GetFileNameWithoutExtension(ex) + "\\app\\" + ex));
             }
+        }
+
+        foreach (string p in cand) if (File.Exists(p)) { app.Exe = p; return p; }
         return null;
     }
 
     [STAThread]
     public static void Main(string[] args)
     {
-        if (args.Length >= 2 && args[0] == "--dump") dumpPath = args[1];
+        if (args.Length >= 2 && args[0] == "--dump") { }
         Application.EnableVisualStyles();
         Application.SetCompatibleTextRenderingDefault(false);
         MainForm f = new MainForm();
-        if (dumpPath != null)
+        if (args.Length >= 2 && args[0] == "--dump")
         {
+            f.dumpPath = args[1];
             System.Windows.Forms.Timer t = new System.Windows.Forms.Timer();
             t.Interval = 6000;
             t.Tick += delegate { f.realExit = true; f.Close(); };
@@ -913,4 +1399,52 @@ public class MainForm : Form
     }
 }
 
+// 重命名对话框
+public class RenameDialog : Form
+{
+    TextBox box;
+    public string Value { get { return box.Text.Trim(); } }
 
+    public RenameDialog(string current, string key)
+    {
+        Text = "重命名卡片";
+        ClientSize = new Size(360, 150);
+        FormBorderStyle = FormBorderStyle.FixedDialog;
+        StartPosition = FormStartPosition.CenterParent;
+        MaximizeBox = false;
+        MinimizeBox = false;
+        Font = new Font("Microsoft YaHei UI", 9f);
+        ShowInTaskbar = false;
+
+        Label l = new Label();
+        l.Text = "给这张卡片起个名字（留空则恢复自动名称）\r\n账号标识：" + key;
+        l.ForeColor = Color.Gray;
+        l.Location = new Point(16, 12);
+        l.Size = new Size(330, 40);
+        Controls.Add(l);
+
+        box = new TextBox();
+        box.Text = current;
+        box.Location = new Point(16, 56);
+        box.Size = new Size(328, 26);
+        box.SelectAll();
+        Controls.Add(box);
+
+        Button ok = new Button();
+        ok.Text = "确定";
+        ok.DialogResult = DialogResult.OK;
+        ok.Location = new Point(176, 100);
+        ok.Size = new Size(80, 30);
+        Controls.Add(ok);
+
+        Button cancel = new Button();
+        cancel.Text = "取消";
+        cancel.DialogResult = DialogResult.Cancel;
+        cancel.Location = new Point(264, 100);
+        cancel.Size = new Size(80, 30);
+        Controls.Add(cancel);
+
+        AcceptButton = ok;
+        CancelButton = cancel;
+    }
+}
